@@ -8,6 +8,7 @@ Anordnung. Saemtliche Masse werden in Zentimetern angezeigt.
 
 from __future__ import annotations
 
+import math
 import queue
 import threading
 import time
@@ -62,6 +63,236 @@ CUT_LINE = "#d93025"
 LIVE_UPDATE_MS = 50
 CANVAS_LEFT = 70
 CANVAS_TOP = 64
+
+PT_PER_CM = 28.3465
+DIMENSION_RGB = (0.094, 0.341, 0.643)  # #1857a4
+
+
+def _edge_unit(start, end):
+    """Einheitsvektor einer Kante oder ``None`` bei entarteter Kante."""
+    dx = end[0] - start[0]
+    dy = end[1] - start[1]
+    length = math.hypot(dx, dy)
+    if length <= 1e-9:
+        return None
+    return dx / length, dy / length
+
+
+def parallel_edge_pair(polygon):
+    """Findet das weitest auseinanderliegende Paar paralleler Kanten.
+
+    Liefert ``(kante_a, kante_b, abstand)`` oder ``None``, wenn das Polygon
+    keine parallelen, nicht benachbarten Kanten besitzt (z. B. Dreieck).
+    Der Abstand ist der senkrechte Abstand der beiden Kantengeraden.
+    """
+    count = len(polygon)
+    if count < 4:
+        return None
+    best = None
+    for first in range(count):
+        unit_first = _edge_unit(polygon[first], polygon[(first + 1) % count])
+        if unit_first is None:
+            continue
+        for second in range(first + 1, count):
+            if (first + 1) % count == second or (second + 1) % count == first:
+                continue
+            unit_second = _edge_unit(
+                polygon[second], polygon[(second + 1) % count]
+            )
+            if unit_second is None:
+                continue
+            cross = abs(
+                unit_first[0] * unit_second[1]
+                - unit_first[1] * unit_second[0]
+            )
+            if cross > 1e-6:
+                continue
+            start_a = polygon[first]
+            start_b = polygon[second]
+            distance_value = abs(
+                unit_first[0] * (start_a[1] - start_b[1])
+                - unit_first[1] * (start_a[0] - start_b[0])
+            )
+            if distance_value <= 1e-6:
+                continue
+            if best is None or distance_value > best[2]:
+                best = (first, second, distance_value)
+    return best
+
+
+def parallel_edge_distance(polygon):
+    """Senkrechter Abstand der parallelen Kanten oder ``None``."""
+    pair = parallel_edge_pair(polygon)
+    return None if pair is None else pair[2]
+
+
+def _point_in_polygon(point, polygon) -> bool:
+    x, y = point
+    inside = False
+    previous = len(polygon) - 1
+    for current in range(len(polygon)):
+        x1, y1 = polygon[current]
+        x2, y2 = polygon[previous]
+        if (y1 > y) != (y2 > y):
+            crossing = (x2 - x1) * (y - y1) / (y2 - y1) + x1
+            if x < crossing:
+                inside = not inside
+        previous = current
+    return inside
+
+
+def _segments_intersect(p1, p2, q1, q2) -> bool:
+    def orientation(a, b, c):
+        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (
+            c[0] - a[0]
+        )
+
+    first = orientation(q1, q2, p1)
+    second = orientation(q1, q2, p2)
+    third = orientation(p1, p2, q1)
+    fourth = orientation(p1, p2, q2)
+    return (
+        (first > 0) != (second > 0)
+        and (third > 0) != (fourth > 0)
+        and abs(first) > 1e-9
+        and abs(second) > 1e-9
+        and abs(third) > 1e-9
+        and abs(fourth) > 1e-9
+    )
+
+
+def _segment_hits_polygon(start, end, polygon) -> bool:
+    if _point_in_polygon(start, polygon) or _point_in_polygon(end, polygon):
+        return True
+    count = len(polygon)
+    for index in range(count):
+        if _segments_intersect(
+            start, end, polygon[index], polygon[(index + 1) % count]
+        ):
+            return True
+    return False
+
+
+def _draw_parallel_dimension(
+    canvas,
+    polygon,
+    to_pdf,
+    *,
+    scale_pt_per_cm: float,
+    plate_width: float,
+    plate_length: float,
+    obstacles=(),
+    offset_pt: float = 10.0,
+    font_size: float = 5.5,
+) -> None:
+    """Zeichnet den Abstand der parallelen Kanten ausserhalb des Teils."""
+    pair = parallel_edge_pair(polygon)
+    if pair is None:
+        return
+    first, second, distance_value = pair
+    count = len(polygon)
+    start_a = polygon[first]
+    start_b = polygon[second]
+    unit = _edge_unit(start_a, polygon[(first + 1) % count])
+    if unit is None:
+        return
+    ux, uy = unit
+
+    projections = [x * ux + y * uy for x, y in polygon]
+    low = min(projections)
+    high = max(projections)
+
+    # Freiraum auf beiden Seiten der Platte bestimmen, damit die Masslinie
+    # möglichst nicht über den Plattenrand hinausläuft.
+    plate_corners = (
+        (0.0, 0.0),
+        (plate_width, 0.0),
+        (0.0, plate_length),
+        (plate_width, plate_length),
+    )
+    plate_projections = [x * ux + y * uy for x, y in plate_corners]
+    room_high = max(plate_projections) - high
+    room_low = low - min(plate_projections)
+    offset_cm = offset_pt / max(scale_pt_per_cm, 1e-9)
+
+    def point_on_line(line_start, projection):
+        step = projection - (line_start[0] * ux + line_start[1] * uy)
+        return (
+            line_start[0] + ux * step,
+            line_start[1] + uy * step,
+        )
+
+    def candidate(projection):
+        start = point_on_line(start_a, projection)
+        end = point_on_line(start_b, projection)
+        collisions = sum(
+            1 for obstacle in obstacles if _segment_hits_polygon(start, end, obstacle)
+        )
+        return collisions, projection, start, end
+
+    candidates = [
+        candidate(high + offset_cm),
+        candidate(low - offset_cm),
+    ]
+    # Bevorzugt eine kollisionsfreie Seite; danach mehr Platz zur Plattenkante.
+    best = min(
+        candidates,
+        key=lambda entry: (
+            entry[0],
+            -(
+                max(plate_projections) - entry[1]
+                if entry[1] > high
+                else entry[1] - min(plate_projections)
+            ),
+        ),
+    )
+    _collisions, lateral, line_start, line_end = best
+    point_a = to_pdf(line_start)
+    point_b = to_pdf(line_end)
+
+    canvas.setStrokeColorRGB(*DIMENSION_RGB)
+    canvas.setLineWidth(0.6)
+    canvas.line(point_a[0], point_a[1], point_b[0], point_b[1])
+
+    tick_x = ux
+    tick_y = -uy
+    for x, y in (point_a, point_b):
+        canvas.line(
+            x - tick_x * 2.5,
+            y - tick_y * 2.5,
+            x + tick_x * 2.5,
+            y + tick_y * 2.5,
+        )
+
+    label = f"{format_number(distance_value)} cm"
+    outward = 1.0 if lateral > high else -1.0
+    middle_x = (point_a[0] + point_b[0]) / 2.0 + tick_x * 5.0 * outward
+    middle_y = (point_a[1] + point_b[1]) / 2.0 + tick_y * 5.0 * outward
+    angle = math.degrees(
+        math.atan2(point_b[1] - point_a[1], point_b[0] - point_a[0])
+    )
+    if angle > 90.0:
+        angle -= 180.0
+    elif angle <= -90.0:
+        angle += 180.0
+
+    text_width = canvas.stringWidth(label, "Helvetica-Bold", font_size)
+    canvas.saveState()
+    canvas.translate(middle_x, middle_y)
+    canvas.rotate(angle)
+    canvas.setFillColorRGB(1.0, 1.0, 1.0)
+    canvas.rect(
+        -text_width / 2.0 - 1.5,
+        -font_size * 0.35,
+        text_width + 3.0,
+        font_size * 0.95,
+        fill=1,
+        stroke=0,
+    )
+    canvas.setFillColorRGB(*DIMENSION_RGB)
+    canvas.setFont("Helvetica-Bold", font_size)
+    canvas.drawCentredString(0.0, 0.0, label)
+    canvas.restoreState()
 
 
 class PlatePlanningWindow(tk.Toplevel):
@@ -1198,147 +1429,164 @@ class PlatePlanningWindow(tk.Toplevel):
             )
             return
 
-        # Layout holen
-        layout = self._result if self._result else self._live_best
+        # Layout holen (dieselbe Ansicht, die der Plattenplaner zeigt)
+        layout = self._strip_to_draw()
         if layout is None:
             from tkinter import messagebox
-            messagebox.showwarning("Keine Anordnung", "Es gibt keine gespeicherte Anordnung zum Export.")
+            messagebox.showwarning(
+                "Keine Anordnung",
+                "Es gibt keine gespeicherte Anordnung zum Export.",
+            )
             return
 
         # PDF-Seitenformate in Points (1 Point = 1/72 Zoll)
         A4_W_PT = 595.28  # 210 mm
         A4_H_PT = 841.89  # 297 mm
         MARGIN_CM = 3.0
-        MARGIN_PT = MARGIN_CM * 28.3465
+        MARGIN_PT = MARGIN_CM * PT_PER_CM
         USABLE_W_PT = A4_W_PT - 2 * MARGIN_PT
         USABLE_H_PT = A4_H_PT - 2 * MARGIN_PT
+        HEADER_PT = 42.0
 
-        # Scale: Plate is 100 cm wide
-        PLATE_W_CM = STRIP_WIDTH_CM
-        PLATE_W_PT = PLATE_W_CM * 28.3465
-        SCALE = USABLE_W_PT / PLATE_W_PT
+        # Platte vollständig auf die A4-Seite skalieren.
+        plate_w_pt = STRIP_WIDTH_CM * PT_PER_CM
+        plate_h_pt = max(layout.length, 0.1) * PT_PER_CM
+        scale = min(
+            USABLE_W_PT / plate_w_pt,
+            (USABLE_H_PT - HEADER_PT) / plate_h_pt,
+        )
+        drawn_w_pt = plate_w_pt * scale
+        drawn_h_pt = plate_h_pt * scale
+        plate_left = MARGIN_PT + (USABLE_W_PT - drawn_w_pt) / 2.0
+        plate_bottom = MARGIN_PT
 
-        # Font setup - Helvetica ist Standard in reportlab
-        c = pdfcanvas.Canvas(filename if filename else "platten_export.pdf",
-                          pagesize=(A4_W_PT, A4_H_PT))
+        def to_pdf(point):
+            x, y = point
+            return (
+                plate_left + x * PT_PER_CM * scale,
+                plate_bottom + (layout.length - y) * PT_PER_CM * scale,
+            )
+
+        c = pdfcanvas.Canvas(
+            filename if filename else "platten_export.pdf",
+            pagesize=(A4_W_PT, A4_H_PT),
+        )
         c.setFont("Helvetica", 10)
 
         # Header
         c.setFillColorRGB(0.12, 0.14, 0.19)
-        c.drawString(MARGIN_PT, A4_H_PT - MARGIN_PT - 12, "GAUBENMASTER – Plattenplanung")
+        c.drawString(
+            MARGIN_PT,
+            A4_H_PT - MARGIN_PT - 12,
+            "GAUBENMASTER – Plattenplanung",
+        )
 
         # Material info
         c.setFont("Helvetica", 9)
-        c.drawString(MARGIN_PT, A4_H_PT - MARGIN_PT - 28, f"Material: {STRIP_WIDTH_CM} cm × {format_number(layout.length)} cm")
+        c.drawString(
+            MARGIN_PT,
+            A4_H_PT - MARGIN_PT - 28,
+            f"Material: {STRIP_WIDTH_CM} cm × {format_number(layout.length)} cm",
+        )
 
-        # Parts
-        c.setFillColorRGB(0, 0.33, 0.66)
-        for i, item in enumerate(layout.items):
-            x0_cm, y0_cm, x1_cm, y1_cm = item.bounds
-            pdf_x0 = MARGIN_PT + (x0_cm * 28.3465) * SCALE
-            pdf_y0 = MARGIN_PT + ((layout.length - y1_cm) * 28.3465) * SCALE
-            pdf_x1 = MARGIN_PT + (x1_cm * 28.3465) * SCALE
-            pdf_y1 = MARGIN_PT + ((layout.length - y0_cm) * 28.3465) * SCALE
-            part_color = (0.133, 0.337, 0.663) if item.part_index <= 10 else (0.6, 0.4, 0.1)
-            c.setFillColorRGB(*part_color)
-            c.rect(pdf_x0, pdf_y0, pdf_x1 - pdf_x0, pdf_y1 - pdf_y0, fill=1, stroke=0)
-            c.setFillColorRGB(0.12, 0.14, 0.19)
-            c.setFont("Helvetica", 7)
-            angle_deg = item.angle % 360.0
-            label = f"Teil {item.part_index}\n{format_number(angle_deg)}°"
-            c.drawString(pdf_x0 + 2, pdf_y1 + 4, label)
-        # Parts (gezeichnet mit Rotation wie im Plattenplaner)
-        c.setFillColorRGB(0, 0.33, 0.66)
-        for i, item in enumerate(layout.items):
-            # Part-Position in PDF-Points umrechnen
-            pdf_x0_cm = item.bounds[0]
-            pdf_y0_cm = layout.length - item.bounds[3]  # Y-axis ist im PDF unten-links
-            pdf_x1_cm = item.bounds[2]
-            pdf_y1_cm = layout.length - item.bounds[1]
-            
-            # Part-Farbe je nach Index
-            part_color = (0.133, 0.337, 0.663) if item.part_index <= 10 else (0.6, 0.4, 0.1)
-            
-            # Part-Polygon in PDF-Koordinaten
-            polygon_vertices = item.polygon
-            
-            # Part an Position und Drehung anpassen
-            cx = (pdf_x0_cm + pdf_x1_cm) / 2  # Part-Zentrum in cm
-            cy = (pdf_y0_cm + pdf_y1_cm) / 2  # Part-Zentrum in cm
-            
-            # Canvas-Zustand speichern
-            c.saveState()
-            
-            # Part-Zentrum versetzen
-            c.translate(MARGIN_PT + cx * 28.3465 * SCALE, MARGIN_PT + cy * 28.3465 * SCALE)
-            
-            # Part drehen (negativer Winkel, da Reportlab andersrum dreht)
-            c.rotate(-item.angle)
-            
-            # Part zeichnen
-            c.setFillColorRGB(*part_color)
-            
-            # Part-Polygon koordinaten anpassen: von cm nach Points, Mittelpunkt als Ursprung
-            transformed_vertices = []
-            for vertex in polygon_vertices:
-                vx, vy = vertex
-                # Verschiebe zum Ursprung, drehe, dann wieder zum Zentrum zurück
-                vx_rel = vx - cx
-                vy_rel = vy - cy
-                # Punkt drehen (negativer Winkel)
-                angle_rad = -math.radians(item.angle)
-                cos_a = math.cos(angle_rad)
-                sin_a = math.sin(angle_rad)
-                vx_rot = vx_rel * cos_a - vy_rel * sin_a
-                vy_rot = vx_rel * sin_a + vy_rel * cos_a
-                # Zum PDF-Zentrum verschieben und umrechnen
-                vx_pdf = MARGIN_PT + (cx + vx_rot) * 28.3465 * SCALE
-                vy_pdf = MARGIN_PT + (cy - vy_rot) * 28.3465 * SCALE  # Y-axis flip
-                transformed_vertices.extend([vx_pdf, vy_pdf])
-            
-            c.setFillColorRGB(*part_color)
-            c.setLineWidth(0.5)
-            c.drawPolygon(*transformed_vertices, fill=1, stroke=0)
-            
-            # Canvas-Zustand wiederherstellen
-            c.restoreState()
-            
-            # Teilbeschriftung
-            c.setFillColorRGB(0.12, 0.14, 0.19)
-            c.setFont("Helvetica", 6)
-            c.drawString(
-                MARGIN_PT + (item.bounds[0] + item.bounds[2]) / 2 * 28.3465 * SCALE,
-                MARGIN_PT + (layout.length - item.bounds[1] - 5) * 28.3465 * SCALE,
-                f"Teil {item.part_index}"
+        # Teile als echte Polygone (item.polygon ist bereits absolut platziert)
+        c.setLineJoin(1)
+        for item in layout.items:
+            color = TAB20[(item.part_index - 1) % len(TAB20)]
+            red, green, blue = (
+                int(color[1:3], 16) / 255.0,
+                int(color[3:5], 16) / 255.0,
+                int(color[5:7], 16) / 255.0,
             )
+            points = [to_pdf(point) for point in item.polygon]
+            if len(points) < 3:
+                continue
+            path = c.beginPath()
+            path.moveTo(*points[0])
+            for point in points[1:]:
+                path.lineTo(*point)
+            path.close()
+            c.setFillColorRGB(red, green, blue)
+            c.setFillAlpha(0.32)
+            c.setStrokeColorRGB(red, green, blue)
+            c.setLineWidth(0.8)
+            c.drawPath(path, fill=1, stroke=1)
+            c.setFillAlpha(1.0)
+
+            centroid_x, centroid_y = to_pdf(polygon_centroid(item.polygon))
+            c.setFillColorRGB(0.07, 0.14, 0.25)
+            c.setFont("Helvetica-Bold", 6)
+            c.drawCentredString(
+                centroid_x, centroid_y + 2, f"Teil {item.part_index}"
+            )
+            c.setFont("Helvetica", 5.5)
+            c.drawCentredString(
+                centroid_x,
+                centroid_y - 5,
+                f"{format_number(item.angle % 360.0)}°",
+            )
+
         # Plattenumrandung (100 cm breit × layout.length cm lang)
-        c.setStrokeColorRGB(0.12, 0.14, 0.19)  # TEXT color
+        c.setStrokeColorRGB(0.12, 0.14, 0.19)
         c.setLineWidth(1)
-        c.rect(MARGIN_PT, MARGIN_PT, USABLE_W_PT, USABLE_H_PT, fill=0, stroke=1)
+        c.rect(
+            plate_left,
+            plate_bottom,
+            drawn_w_pt,
+            drawn_h_pt,
+            fill=0,
+            stroke=1,
+        )
 
         # Cut lines (rot gepunktet)
+        try:
+            segments = layout.cut_plan.segments
+        except (CutModelError, ZeroDivisionError):
+            segments = ()
         c.setStrokeColorRGB(0.855, 0.188, 0.188)  # #d93025
+        c.setLineWidth(1)
         c.setDash(6, 4)
-        plan = layout.cut_plan
-        for segment in plan.segments:
-            x0, y0 = segment.start
-            x1, y1 = segment.end
-            px0 = MARGIN_PT + (x0 * 28.3465) * SCALE
-            py0 = MARGIN_PT + ((layout.length - y0) * 28.3465) * SCALE
-            px1 = MARGIN_PT + (x1 * 28.3465) * SCALE
-            py1 = MARGIN_PT + ((layout.length - y1) * 28.3465) * SCALE
-            c.line(px0, py0, px1, py1)
-            c.setDash()
+        for segment in segments:
+            start_x, start_y = to_pdf(segment.start)
+            end_x, end_y = to_pdf(segment.end)
+            c.line(start_x, start_y, end_x, end_y)
+        c.setDash()
+
+        # Abstand der parallelen Kanten je Teil, ausserhalb des Teils
+        placements = list(layout.items)
+        for item in placements:
+            obstacles = [
+                other.polygon for other in placements if other is not item
+            ]
+            _draw_parallel_dimension(
+                c,
+                item.polygon,
+                to_pdf,
+                scale_pt_per_cm=PT_PER_CM * scale,
+                plate_width=STRIP_WIDTH_CM,
+                plate_length=layout.length,
+                obstacles=obstacles,
+            )
 
         # Footer info
         c.setFont("Helvetica", 8)
-        c.drawString(MARGIN_PT, MARGIN_PT / 2, f"{len(layout.items)} Teile · Skaliert 1:{int(1/SCALE)} · Schnittlinien rot gepunktet")
+        c.drawString(
+            MARGIN_PT,
+            MARGIN_PT / 2,
+            (
+                f"{len(layout.items)} Teile · Skaliert 1:{int(1 / scale)} · "
+                "Schnittlinien rot gepunktet · "
+                "blaue Maße = Abstand paralleler Kanten"
+            ),
+        )
 
         c.showPage()
         c.save()
 
         from tkinter import messagebox
-        messagebox.showinfo("PDF exportiert", f"PDF wurde gespeichert: {filename}")
+        messagebox.showinfo(
+            "PDF exportiert", f"PDF wurde gespeichert: {filename}"
+        )
 
     # ------------------------------------------------------------------
     # Synchroner Pfad (Tests, Skripte, Enter-Taste)

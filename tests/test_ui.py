@@ -255,6 +255,16 @@ class UiSmokeTests(unittest.TestCase):
         self.assertEqual(data.count(b"/Type /Page "), 2)
         self.assertIn(b"Teil 1", data)
 
+    def test_parallel_edge_distance_for_rotated_part(self):
+        from gaubenmaster.plateplanning import parallel_edge_distance
+
+        trapezoid = ((0.0, 0.0), (10.0, 0.0), (8.0, 4.0), (2.0, 4.0))
+        self.assertAlmostEqual(parallel_edge_distance(trapezoid), 4.0)
+        rotated = [(-y, x) for x, y in trapezoid]
+        self.assertAlmostEqual(parallel_edge_distance(rotated), 4.0)
+        triangle = ((0.0, 0.0), (5.0, 0.0), (2.0, 3.0))
+        self.assertIsNone(parallel_edge_distance(triangle))
+
     def test_invalid_input_shows_error(self):
         self.app.side_vars["a"].set("1")
         self.app.side_vars["b"].set("1")
