@@ -254,6 +254,37 @@ class UiSmokeTests(unittest.TestCase):
         self.assertTrue(data.startswith(b"%PDF-1.4"))
         self.assertEqual(data.count(b"/Type /Page "), 2)
         self.assertIn(b"Teil 1", data)
+        self.assertIn("Höhe".encode("cp1252"), data)
+
+    def test_part_drawing_has_height_dimension(self):
+        from gaubenmaster.partdraw import draw_part, height_axis
+
+        self.app._calculate()
+        self.app.height_var.set(True)
+        self.app._rebuild_view()
+        self.assertTrue(self.app.parts)
+        canvas = tk.Canvas(self.root, width=500, height=400)
+        axis = height_axis(self.app.triangle, self.app._height_name())
+        draw_part(
+            canvas,
+            self.app.parts[0],
+            (0.0, 0.0, 500.0, 400.0),
+            axis,
+            3.0,
+            3.5,
+            4.5,
+            compact=False,
+        )
+        from gaubenmaster.formatting import format_number
+
+        labels = [
+            canvas.itemcget(item, "text")
+            for item in canvas.find_withtag("height-label")
+        ]
+        expected = (
+            f"Höhe {format_number(self.app.parts[0].height_cm + 3.5 + 4.5)}"
+        )
+        self.assertIn(expected, labels)
 
     def test_parallel_edge_distance_for_rotated_part(self):
         from gaubenmaster.plateplanning import parallel_edge_distance
