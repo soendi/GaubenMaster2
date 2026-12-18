@@ -255,9 +255,16 @@ class UiSmokeTests(unittest.TestCase):
         self.assertEqual(data.count(b"/Type /Page "), 2)
         self.assertIn(b"Teil 1", data)
         self.assertIn("Höhe".encode("cp1252"), data)
+        self.assertIn("Länge".encode("cp1252"), data)
 
     def test_part_drawing_has_height_dimension(self):
-        from gaubenmaster.partdraw import draw_part, height_axis
+        from gaubenmaster.partdraw import (
+            _extended_geometry,
+            _local_points,
+            _rotate_points,
+            draw_part,
+            height_axis,
+        )
 
         self.app._calculate()
         self.app.height_var.set(True)
@@ -274,6 +281,7 @@ class UiSmokeTests(unittest.TestCase):
             3.5,
             4.5,
             compact=False,
+            rotate_clockwise=True,
         )
         from gaubenmaster.formatting import format_number
 
@@ -285,6 +293,19 @@ class UiSmokeTests(unittest.TestCase):
             f"Höhe {format_number(self.app.parts[0].height_cm + 3.5 + 4.5)}"
         )
         self.assertIn(expected, labels)
+
+        local = _local_points(self.app.parts[0].points, axis)
+        extended = _rotate_points(
+            _extended_geometry(local, 3.0, 3.5, 4.5)[0], True
+        )
+        expected_length = max(point[1] for point in extended) - min(
+            point[1] for point in extended
+        )
+        length_labels = [
+            canvas.itemcget(item, "text")
+            for item in canvas.find_withtag("length-label")
+        ]
+        self.assertIn(f"Länge {format_number(expected_length)}", length_labels)
 
     def test_parallel_edge_distance_for_rotated_part(self):
         from gaubenmaster.plateplanning import parallel_edge_distance

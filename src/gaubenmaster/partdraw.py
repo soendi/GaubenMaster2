@@ -275,6 +275,92 @@ def _draw_height_dimension(
     )
 
 
+def _draw_length_dimension(
+    canvas: tk.Canvas,
+    extended_screen: list[Point],
+    length_axis: Point,
+    side: Point,
+    length_cm: float,
+    *,
+    compact: bool,
+    tags: tuple[str, ...],
+) -> None:
+    """Zeichnet die Gesamtlaenge des Teils ausserhalb der Kontur."""
+    if len(extended_screen) < 3:
+        return
+    axis_x, axis_y = length_axis
+    lateral_x, lateral_y = side
+    extents = [x * axis_x + y * axis_y for x, y in extended_screen]
+    minimum, maximum = min(extents), max(extents)
+    if maximum - minimum <= 1e-6:
+        return
+
+    lateral_values = [
+        x * lateral_x + y * lateral_y for x, y in extended_screen
+    ]
+    gap = 42.0 if compact else 46.0
+    line_lateral = max(lateral_values) + gap
+    label_gap = 7.0 if compact else 10.0
+    tick = 3.0 if compact else 4.5
+
+    def point(extent: float, lateral: float) -> Point:
+        return (
+            axis_x * extent + lateral_x * lateral,
+            axis_y * extent + lateral_y * lateral,
+        )
+
+    start = point(minimum, line_lateral)
+    end = point(maximum, line_lateral)
+
+    def anchor(target: float) -> Point:
+        matches = [
+            vertex
+            for vertex in extended_screen
+            if abs(vertex[0] * axis_x + vertex[1] * axis_y - target) <= 1e-4
+        ]
+        if not matches:
+            return point(target, max(lateral_values))
+        return max(
+            matches,
+            key=lambda vertex: vertex[0] * lateral_x + vertex[1] * lateral_y,
+        )
+
+    for target, endpoint in ((minimum, start), (maximum, end)):
+        source = anchor(target)
+        canvas.create_line(
+            source[0],
+            source[1],
+            endpoint[0],
+            endpoint[1],
+            fill=DIMENSION,
+            width=1,
+            dash=(2, 2),
+            tags=(*tags, "length-extension"),
+        )
+
+    _draw_dimension_line(
+        canvas,
+        start[0],
+        start[1],
+        end[0],
+        end[1],
+        (*tags, "length-dimension"),
+        tick=tick,
+    )
+    middle_x = (start[0] + end[0]) / 2.0 + lateral_x * label_gap
+    middle_y = (start[1] + end[1]) / 2.0 + lateral_y * label_gap
+    _text_with_background(
+        canvas,
+        middle_x,
+        middle_y,
+        f"Länge {_format_length(length_cm)}",
+        DIMENSION,
+        ("Segoe UI", 7 if compact else 10, "bold"),
+        angle=_text_angle(start, end),
+        tags=(*tags, "length-label"),
+    )
+
+
 def _draw_part_angles(
     canvas: tk.Canvas,
     screen: list[Point],
@@ -609,15 +695,34 @@ def draw_part(
             extended_height = max(point[0] for point in extended_points) - min(
                 point[0] for point in extended_points
             )
+            extended_length = max(point[1] for point in extended_points) - min(
+                point[1] for point in extended_points
+            )
+            length_axis = (0.0, -1.0)
+            length_side = (1.0, 0.0)
         else:
             extended_height = max(point[1] for point in extended_points) - min(
                 point[1] for point in extended_points
             )
+            extended_length = max(point[0] for point in extended_points) - min(
+                point[0] for point in extended_points
+            )
+            length_axis = (1.0, 0.0)
+            length_side = (0.0, -1.0)
         _draw_height_dimension(
             canvas,
             extended_screen,
             (1.0, 0.0) if rotate_clockwise else (0.0, -1.0),
             extended_height,
+            compact=compact,
+            tags=tags,
+        )
+        _draw_length_dimension(
+            canvas,
+            extended_screen,
+            length_axis,
+            length_side,
+            extended_length,
             compact=compact,
             tags=tags,
         )
